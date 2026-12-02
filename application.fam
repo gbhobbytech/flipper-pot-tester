@@ -1,0 +1,11 @@
+App(
+    appid="gbhobbytech_pot_tester",
+    name="Pot Tester",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="pot_tester_app",
+    requires=["gui"],
+    stack_size=2048,
+    fap_category="GPIO",
+    fap_version=(0, 1),
+    fap_author="Enlighten Tech",
+)
