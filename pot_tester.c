@@ -2,6 +2,8 @@
 #include <furi_hal.h>
 #include <gui/gui.h>
 #include <input/input.h>
+#include <notification/notification.h>
+#include <notification/notification_messages.h>
 #include <stdio.h>
 #include "entech_ui.h"
 
@@ -279,6 +281,58 @@ static void draw_callback(Canvas* canvas, void* context) {
     }
 }
 
+// App-local inactivity timeout. No changes to system settings.
+#define BACKLIGHT_TIMEOUT_MS 60000U
+#define WAKE_ADC_THRESHOLD 6U
+
+typedef struct {
+    bool held;
+    uint32_t last_activity;
+    uint16_t adc_reference;
+    PotPage previous_page;
+} PotBacklight;
+
+static void backlight_release(NotificationApp* notifications, PotBacklight* state) {
+    if(state->held) {
+        notification_message_block(notifications, &sequence_display_backlight_enforce_auto);
+        state->held = false;
+    }
+}
+
+static void backlight_update(
+    NotificationApp* notifications, PotBacklight* state,
+    PotPage page, uint16_t raw, bool activity) {
+    uint32_t now = furi_get_tick();
+
+    // Ignore stale readings when entering a different screen.
+    if(page != state->previous_page) {
+        state->adc_reference = raw;
+        state->previous_page = page;
+    }
+
+    if(page == PageLive || page == PageEndpoints) {
+        uint16_t change = raw >= state->adc_reference ?
+            raw - state->adc_reference : state->adc_reference - raw;
+        if(change >= WAKE_ADC_THRESHOLD) {
+            state->adc_reference = raw;
+            activity = true;
+        }
+    }
+
+    if(activity) {
+        state->last_activity = now;
+        // The firmware uses a reference-counted lock. Acquire only once.
+        if(!state->held) {
+            notification_message_block(notifications, &sequence_display_backlight_enforce_on);
+            state->held = true;
+        }
+    } else if(state->held &&
+              (uint32_t)(now - state->last_activity) >=
+                  furi_ms_to_ticks(BACKLIGHT_TIMEOUT_MS)) {
+        backlight_release(notifications, state);
+    }
+}
+
 static void input_callback(InputEvent* event, void* context) {
     PotTester* app = context;
     furi_message_queue_put(app->queue, event, 0);
@@ -329,6 +383,10 @@ int32_t pot_tester_app(void* p) {
     Gui* gui = furi_record_open(RECORD_GUI);
     gui_add_view_port(gui, view_port, GuiLayerFullscreen);
 
+    NotificationApp* notifications = furi_record_open(RECORD_NOTIFICATION);
+    PotBacklight backlight = {0};
+    backlight_update(notifications, &backlight, PageMenu, 0, true);
+
     bool running = true;
     InputEvent event;
 
@@ -341,7 +399,9 @@ int32_t pot_tester_app(void* p) {
 
         view_port_update(view_port);
 
+        bool button_activity = false;
         if(furi_message_queue_get(app.queue, &event, 50) == FuriStatusOk) {
+            button_activity = event.type != InputTypeRelease;
             furi_mutex_acquire(app.mutex, FuriWaitForever);
 
             if(event.type == InputTypeShort) {
@@ -378,7 +438,16 @@ int32_t pot_tester_app(void* p) {
 
             furi_mutex_release(app.mutex);
         }
+
+        // Notification calls must run outside the GUI state mutex.
+        if(running) {
+            backlight_update(notifications, &backlight, app.page, raw, button_activity);
+        }
     }
+
+    // Return the backlight to automatic control even when exiting early.
+    backlight_release(notifications, &backlight);
+    furi_record_close(RECORD_NOTIFICATION);
 
     // Release resources on exit.
     view_port_enabled_set(view_port, false);
