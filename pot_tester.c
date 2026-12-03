@@ -16,8 +16,42 @@ typedef enum {
     PageCalibration,
     PageEndpoints,
     PageIdentifyResult,
-    PageCalibrationResult
+    PageCalibrationResult,
+    PageSweepResult
 } PotPage;
+
+#define SWEEP_PASSES 3U
+#define SWEEP_BINS 20U
+#define SWEEP_TRACE 48U
+#define SWEEP_MIN_SPAN 160U
+#define SWEEP_SAMPLE_MS 10U
+#define SWEEP_TRACE_MS 100U
+#define SWEEP_MIN_MS 2000U
+#define SWEEP_MAX_GAP_MS 50U
+#define SWEEP_BIN_MASK ((1UL << SWEEP_BINS) - 1UL)
+
+typedef struct {
+    bool increasing;
+    bool active;
+    bool departed;
+    bool reversing;
+    bool too_fast;
+    uint8_t completed;
+    uint8_t end_samples;
+    uint16_t previous;
+    uint16_t frontier;
+    uint32_t start_tick;
+    uint32_t last_sample;
+    uint32_t last_trace;
+    uint32_t mask;
+    uint32_t pass_masks[SWEEP_PASSES];
+    uint16_t sample_count;
+    uint16_t gap_count;
+    bool limited;
+    uint8_t trace[SWEEP_TRACE];
+    uint8_t trace_count;
+    uint8_t trace_next;
+} SweepState;
 
 typedef struct {
     FuriMutex* mutex;
@@ -28,6 +62,8 @@ typedef struct {
     uint16_t first_endpoint;
     bool first_captured;
     bool identifying;
+    bool sweeping;
+    SweepState sweep;
     uint16_t midpoint;
     uint32_t pullup_ohms;
     uint8_t reference_index;
@@ -96,10 +132,17 @@ static uint8_t pot_position(uint16_t raw, uint16_t min, uint16_t max) {
 
 static void begin_endpoints(PotTester* app, bool identifying) {
     app->identifying = identifying;
+    app->sweeping = false;
     app->midpoint = 0;
     app->first_captured = false;
     app->first_endpoint = 0;
     app->page = PageEndpoints;
+}
+
+static void begin_sweep(PotTester* app) {
+    begin_endpoints(app, false);
+    app->sweeping = true;
+    app->sweep = (SweepState){0};
 }
 
 static void capture_endpoint(PotTester* app) {
@@ -115,19 +158,27 @@ static void capture_endpoint(PotTester* app) {
     uint16_t min = raw < app->first_endpoint ? raw : app->first_endpoint;
     uint16_t max = raw > app->first_endpoint ? raw : app->first_endpoint;
 
-    if(endpoints_valid(min, max)) {
+    if(endpoints_valid(min, max) &&
+       (!app->sweeping || (uint32_t)(max - min) >= SWEEP_MIN_SPAN)) {
         app->raw_min = min;
         app->raw_max = max;
-        app->page = app->identifying ? PageIdentify : PageLive;
+        if(app->sweeping) {
+            // Start the first pass at the second captured stop.
+            app->sweep.increasing = raw == min;
+            app->page = PageSweep;
+        } else {
+            app->page = app->identifying ? PageIdentify : PageLive;
+        }
     }
 }
 
 static void draw_endpoints(
-    Canvas* canvas, uint16_t raw, bool first_captured, uint16_t first, bool identifying) {
+    Canvas* canvas, uint16_t raw, bool first_captured, uint16_t first, bool identifying, bool sweeping) {
     char text[32];
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 4, 10,
+        sweeping ? (first_captured ? "SWEEP SET 2/2" : "SWEEP SET 1/2") :
         identifying ? (first_captured ? "IDENTIFY 2/3" : "IDENTIFY 1/3") :
                       (first_captured ? "CALIBRATE 2/2" : "CALIBRATE 1/2"));
     canvas_draw_line(canvas, 4, 13, 123, 13);
@@ -144,6 +195,9 @@ static void draw_endpoints(
     if(raw >= ADC_SATURATION) {
         canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom,
             "ADC LIMIT - CHECK POT");
+    } else if(first_captured && sweeping && (uint32_t)(max - min) < SWEEP_MIN_SPAN) {
+        canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom,
+            "NEED 160 ADC COUNTS");
     } else if(first_captured && !endpoints_valid(min, max)) {
         canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom,
             "MORE RANGE NEEDED");
@@ -438,6 +492,214 @@ static void draw_live(
     canvas_draw_str(canvas, 102, 63, "BACK");
 }
 
+// Sweep analysis uses raw counts, not rounded display percentages.
+static uint16_t sweep_distance(uint16_t a, uint16_t b) {
+    return a >= b ? a - b : b - a;
+}
+
+static uint16_t sweep_tolerance(uint16_t min, uint16_t max) {
+    uint16_t tolerance = (max - min) / 50U;
+    return tolerance < 6U ? 6U : tolerance;
+}
+
+static bool sweep_at_stop(uint16_t raw, uint16_t target, uint16_t tolerance) {
+    return raw < ADC_SATURATION && sweep_distance(raw, target) <= tolerance;
+}
+
+static uint32_t sweep_region(uint16_t raw, uint16_t min, uint16_t max) {
+    if(raw <= min) return 1U;
+    if(raw >= max) return 1UL << (SWEEP_BINS - 1U);
+    return 1UL << ((uint32_t)(raw - min) * SWEEP_BINS / (max - min));
+}
+
+static uint32_t sweep_neighbours(uint32_t mask) {
+    return (mask | (mask << 1U) | (mask >> 1U)) & SWEEP_BIN_MASK;
+}
+
+static uint32_t sweep_repeated(const SweepState* sweep) {
+    uint32_t repeated = 0;
+    for(uint8_t i = 0; i < sweep->completed; i++) {
+        for(uint8_t j = i + 1U; j < sweep->completed; j++) {
+            repeated |= (sweep->pass_masks[i] & sweep_neighbours(sweep->pass_masks[j]));
+            repeated |= (sweep->pass_masks[j] & sweep_neighbours(sweep->pass_masks[i]));
+        }
+    }
+    return repeated;
+}
+
+static void sweep_trace_add(SweepState* sweep, uint8_t position) {
+    sweep->trace[sweep->trace_next] = position;
+    sweep->trace_next = (sweep->trace_next + 1U) % SWEEP_TRACE;
+    if(sweep->trace_count < SWEEP_TRACE) sweep->trace_count++;
+}
+
+static bool sweep_start(PotTester* app, uint32_t now) {
+    SweepState* sweep = &app->sweep;
+    uint16_t start = sweep->increasing ? app->raw_min : app->raw_max;
+    if(sweep->active || !sweep_at_stop(app->raw, start,
+                                      sweep_tolerance(app->raw_min, app->raw_max))) return false;
+    sweep->active = true;
+    sweep->departed = false;
+    sweep->reversing = false;
+    sweep->too_fast = false;
+    sweep->end_samples = 0;
+    sweep->mask = 0;
+    sweep->sample_count = 0;
+    sweep->gap_count = 0;
+    sweep->previous = app->raw;
+    sweep->frontier = app->raw;
+    sweep->last_sample = now;
+    sweep->last_trace = now;
+    sweep->trace_count = 0;
+    sweep->trace_next = 0;
+    sweep_trace_add(sweep, pot_position(app->raw, app->raw_min, app->raw_max));
+    return true;
+}
+
+static void sweep_sample(PotTester* app, uint16_t raw, uint32_t now) {
+    SweepState* sweep = &app->sweep;
+    if(!sweep->active) return;
+    uint32_t elapsed = now - sweep->last_sample;
+    if(elapsed < furi_ms_to_ticks(SWEEP_SAMPLE_MS)) return;
+    sweep->last_sample = now;
+    uint16_t min = app->raw_min, max = app->raw_max;
+    uint16_t span = max - min;
+    uint16_t tolerance = sweep_tolerance(min, max);
+    uint16_t start = sweep->increasing ? min : max;
+    uint16_t target = sweep->increasing ? max : min;
+    uint16_t reversal = span / 50U;
+    if(reversal < 8U) reversal = 8U;
+    uint16_t jump = span * 12U / 100U;
+    if(jump < 12U) jump = 12U;
+
+    if((uint32_t)(now - sweep->last_trace) >= furi_ms_to_ticks(SWEEP_TRACE_MS)) {
+        sweep_trace_add(sweep, pot_position(raw, min, max));
+        sweep->last_trace = now;
+    }
+
+    // Timing begins on actual departure, not while the user waits at the stop.
+    if(!sweep->departed) {
+        if(sweep_at_stop(raw, start, tolerance)) {
+            sweep->previous = raw;
+            sweep->frontier = raw;
+            return;
+        }
+        sweep->departed = true;
+        sweep->start_tick = now;
+    }
+
+    if(sweep->sample_count < UINT16_MAX) sweep->sample_count++;
+    bool gap = elapsed > furi_ms_to_ticks(SWEEP_MAX_GAP_MS);
+    if(gap && sweep->gap_count < UINT16_MAX) sweep->gap_count++;
+
+    // Out-of-range excursions are mapped to the last observed valid region.
+    if(raw >= ADC_SATURATION || (uint32_t)raw + tolerance < min ||
+       (uint32_t)raw > (uint32_t)max + tolerance) {
+        sweep->mask |= sweep_region(sweep->previous, min, max);
+        sweep->end_samples = 0;
+        return;
+    }
+
+    // Rapid changes are candidates only: a rapid hand movement can look the same.
+    if(!gap && sweep_distance(raw, sweep->previous) >= jump) {
+        // Mark both edges of an observed jump; do not infer unobserved positions.
+        sweep->mask |= sweep_region(sweep->previous, min, max) | sweep_region(raw, min, max);
+    }
+    sweep->previous = raw;
+
+    // Compare with the furthest progress in the requested direction.
+    if((sweep->increasing && raw >= sweep->frontier) ||
+       (!sweep->increasing && raw <= sweep->frontier)) {
+        sweep->frontier = raw;
+        sweep->reversing = false;
+    } else if(sweep_distance(raw, sweep->frontier) >= reversal && !sweep->reversing) {
+        sweep->mask |= sweep_region(sweep->frontier, min, max);
+        sweep->reversing = true;
+    }
+
+    // Require three consecutive samples at the destination to finish a pass.
+    if(!sweep_at_stop(raw, target, tolerance)) {
+        sweep->end_samples = 0;
+        return;
+    }
+    if(++sweep->end_samples < 3U) return;
+
+    sweep->active = false;
+    if((uint32_t)(now - sweep->start_tick) < furi_ms_to_ticks(SWEEP_MIN_MS)) {
+        sweep->too_fast = true;
+        return; // Return to the same starting stop and repeat this pass.
+    }
+    if((uint32_t)sweep->gap_count * 10U > sweep->sample_count) sweep->limited = true;
+    sweep->pass_masks[sweep->completed++] = sweep->mask;
+    if(sweep->completed >= SWEEP_PASSES) {
+        app->page = PageSweepResult;
+    } else {
+        sweep->increasing = !sweep->increasing;
+    }
+}
+
+static void draw_sweep(Canvas* canvas, const SweepState* sweep,
+                       uint16_t raw, uint16_t min, uint16_t max) {
+    char text[32];
+    canvas_set_font(canvas, FontPrimary);
+    snprintf(text, sizeof(text), "SWEEP %u/%u", (unsigned)(sweep->completed + 1U), SWEEP_PASSES);
+    canvas_draw_str(canvas, 4, 10, text);
+    uint8_t position = pot_position(raw, min, max);
+    canvas_set_font(canvas, FontSecondary);
+    snprintf(text, sizeof(text), "%u%%", (unsigned)position);
+    canvas_draw_str_aligned(canvas, 124, 10, AlignRight, AlignBottom, text);
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+
+    if(sweep->active) {
+        canvas_draw_str_aligned(canvas, 64, 23, AlignCenter, AlignBottom,
+            sweep->increasing ? "SLOWLY TO 100%" : "SLOWLY TO 0%");
+        canvas_draw_frame(canvas, 4, 26, 120, 28);
+        uint8_t first = (sweep->trace_next + SWEEP_TRACE - sweep->trace_count) % SWEEP_TRACE;
+        for(uint8_t i = 1; i < sweep->trace_count; i++) {
+            uint8_t a = sweep->trace[(first + i - 1U) % SWEEP_TRACE];
+            uint8_t b = sweep->trace[(first + i) % SWEEP_TRACE];
+            canvas_draw_line(canvas, 6 + (i - 1U) * 115 / (SWEEP_TRACE - 1U), 51 - a * 23 / 100,
+                6 + i * 115 / (SWEEP_TRACE - 1U), 51 - b * 23 / 100);
+        }
+    } else {
+        uint16_t start = sweep->increasing ? min : max;
+        bool ready = sweep_at_stop(raw, start, sweep_tolerance(min, max));
+        canvas_draw_str_aligned(canvas, 64, 26, AlignCenter, AlignBottom,
+            sweep->too_fast ? "TOO FAST - RETRY" : "MOVE TO START STOP");
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignBottom,
+            sweep->increasing ? "0% -> 100%" : "100% -> 0%");
+        canvas_draw_str_aligned(canvas, 64, 50, AlignCenter, AlignBottom,
+            ready ? "TURN IN 3-5 SEC" : "RETURN TO START");
+        if(ready) entech_hint_ok(canvas, 4, 63, "START");
+    }
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
+static void draw_sweep_result(Canvas* canvas, const SweepState* sweep) {
+    uint32_t repeated = sweep_repeated(sweep);
+    uint32_t all = 0;
+    for(uint8_t i = 0; i < sweep->completed; i++) all |= sweep->pass_masks[i];
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10, "SWEEP RESULT");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, 64, 25, AlignCenter, AlignBottom,
+        sweep->limited ? "LIMITED SAMPLING" : repeated ? "REPEAT SUSPECT" :
+        all ? "ISOLATED EVENTS" : "NO EVENTS FOUND");
+    // Twenty electrical regions: empty = no event, dot = isolated, filled = repeat.
+    for(uint8_t i = 0; i < SWEEP_BINS; i++) {
+        uint8_t x = 4 + i * 6U;
+        canvas_draw_frame(canvas, x, 30, 6, 12);
+        if(repeated & (1UL << i)) canvas_draw_box(canvas, x + 1, 31, 4, 10);
+        else if(all & (1UL << i)) canvas_draw_disc(canvas, x + 3, 36, 1);
+    }
+    canvas_draw_str(canvas, 4, 53, "0%");
+    canvas_draw_str_aligned(canvas, 64, 53, AlignCenter, AlignBottom, "3 PASSES");
+    canvas_draw_str_aligned(canvas, 124, 53, AlignRight, AlignBottom, "100%");
+    entech_hint_ok(canvas, 4, 63, "RETEST");
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
 static void draw_callback(Canvas* canvas, void* context) {
     PotTester* app = context;
 
@@ -449,6 +711,8 @@ static void draw_callback(Canvas* canvas, void* context) {
     uint16_t first = app->first_endpoint;
     bool first_captured = app->first_captured;
     bool identifying = app->identifying;
+    bool sweeping = app->sweeping;
+    SweepState sweep = app->sweep;
     uint16_t midpoint = app->midpoint;
     uint32_t pullup = app->pullup_ohms;
     uint32_t reference = reference_values[app->reference_index];
@@ -470,7 +734,7 @@ static void draw_callback(Canvas* canvas, void* context) {
         break;
 
     case PageEndpoints:
-        draw_endpoints(canvas, raw, first_captured, first, identifying);
+        draw_endpoints(canvas, raw, first_captured, first, identifying, sweeping);
         break;
 
     case PageLive:
@@ -493,22 +757,12 @@ static void draw_callback(Canvas* canvas, void* context) {
         draw_calibration_result(canvas, pullup, cal_saved);
         break;
 
-    default:
-        canvas_set_font(canvas, FontPrimary);
+    case PageSweep:
+        draw_sweep(canvas, &sweep, raw, min, max);
+        break;
 
-        canvas_draw_str(
-            canvas, 4, 10,
-            menu_items[page - PageLive]);
-
-        canvas_draw_line(canvas, 4, 13, 123, 13);
-
-        canvas_set_font(canvas, FontSecondary);
-
-        canvas_draw_str_aligned(
-            canvas, 64, 32,
-            AlignCenter, AlignCenter, "COMING SOON");
-
-        canvas_draw_str(canvas, 102, 63, "BACK");
+    case PageSweepResult:
+        draw_sweep_result(canvas, &sweep);
         break;
     }
 }
@@ -543,7 +797,7 @@ static void backlight_update(
     }
 
     if(page == PageLive || page == PageEndpoints || page == PageIdentify ||
-       page == PageCalibration) {
+       page == PageCalibration || page == PageSweep) {
         uint16_t change = raw >= state->adc_reference ?
             raw - state->adc_reference : state->adc_reference - raw;
         if(change >= WAKE_ADC_THRESHOLD) {
@@ -625,6 +879,7 @@ int32_t pot_tester_app(void* p) {
 
     bool running = true;
     InputEvent event;
+    uint32_t last_draw = furi_get_tick();
 
     while(running) {
         uint16_t raw = furi_hal_adc_read(adc, FuriHalAdcChannel4);
@@ -632,13 +887,20 @@ int32_t pot_tester_app(void* p) {
         furi_mutex_acquire(app.mutex, FuriWaitForever);
         app.raw = raw;
         if(app.page == PageCalibration) calibration_sample(&app, raw);
+        uint32_t now = furi_get_tick();
+        if(app.page == PageSweep) sweep_sample(&app, raw, now);
+        bool fast_sampling = app.page == PageSweep && app.sweep.active;
         furi_mutex_release(app.mutex);
 
-        view_port_update(view_port);
+        // Keep acquisition faster than the GUI during an active sweep.
+        if(!fast_sampling || (uint32_t)(now - last_draw) >= furi_ms_to_ticks(50U)) {
+            view_port_update(view_port);
+            last_draw = now;
+        }
 
         bool button_activity = false;
         uint32_t pending_calibration = 0;
-        if(furi_message_queue_get(app.queue, &event, 50) == FuriStatusOk) {
+        if(furi_message_queue_get(app.queue, &event, fast_sampling ? furi_ms_to_ticks(SWEEP_SAMPLE_MS) : 50U) == FuriStatusOk) {
             button_activity = event.type != InputTypeRelease;
             furi_mutex_acquire(app.mutex, FuriWaitForever);
 
@@ -654,6 +916,8 @@ int32_t pot_tester_app(void* p) {
                     case InputKeyOk:
                         if(app.menu_index == 0) {
                             begin_endpoints(&app, false);
+                        } else if(app.menu_index == 1) {
+                            begin_sweep(&app);
                         } else if(app.menu_index == 2) {
                             begin_endpoints(&app, true);
                         } else if(app.menu_index == 3) {
@@ -669,9 +933,14 @@ int32_t pot_tester_app(void* p) {
                         break;
                     }
                 } else if(event.key == InputKeyBack) {
+                    app.sweep.active = false;
                     app.page = PageMenu;
                 } else if(app.page == PageEndpoints && event.key == InputKeyOk) {
                     capture_endpoint(&app);
+                } else if(app.page == PageSweep && event.key == InputKeyOk) {
+                    sweep_start(&app, furi_get_tick());
+                } else if(app.page == PageSweepResult && event.key == InputKeyOk) {
+                    begin_sweep(&app);
                 } else if(app.page == PageIdentify && event.key == InputKeyOk) {
                     if(midpoint_valid(app.raw, app.raw_min, app.raw_max)) {
                         app.midpoint = app.raw;
