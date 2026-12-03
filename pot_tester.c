@@ -17,7 +17,12 @@ typedef enum {
     PageEndpoints,
     PageIdentifyResult,
     PageCalibrationResult,
-    PageSweepResult
+    PageSweepResult,
+    PageSweepDetails,
+    PageSweepMap,
+    PageHelp,
+    PageHelpUsage,
+    PageHelpAbout
 } PotPage;
 
 #define SWEEP_PASSES 3U
@@ -109,7 +114,9 @@ static void draw_menu(Canvas* canvas, uint8_t selected) {
         canvas_set_color(canvas, ColorBlack);
     }
 
-    entech_menu_footer(canvas);
+    entech_hint_ok(canvas, 4, 63, "OPEN");
+    entech_hint_double(canvas, 47, 63, "HELP");
+    canvas_draw_str(canvas, 102, 63, "BACK");
 }
 
 #define MIN_ADC_SPAN 32
@@ -675,6 +682,69 @@ static void draw_sweep(Canvas* canvas, const SweepState* sweep,
     canvas_draw_str(canvas, 102, 63, "BACK");
 }
 
+static uint8_t sweep_affected_passes(const SweepState* sweep) {
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < sweep->completed; i++) {
+        if(sweep->pass_masks[i]) count++;
+    }
+    return count;
+}
+
+static void draw_sweep_summary(Canvas* canvas, const SweepState* sweep) {
+    char text[32];
+    uint8_t affected = sweep_affected_passes(sweep);
+    uint32_t repeated = sweep_repeated(sweep);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10, "TEST COMPLETE");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    const char* status = sweep->limited ? "INCONCLUSIVE" :
+        affected ? "SUSPECT" : "GOOD";
+    canvas_draw_str_aligned(canvas, 64, 29, AlignCenter, AlignBottom, status);
+    canvas_set_font(canvas, FontSecondary);
+    const char* reason = sweep->limited ? "LIMITED SAMPLING" :
+        repeated ? "REPEATED IRREGULARITIES" :
+        affected ? "ISOLATED IRREGULARITIES" : "NO EVENTS FOUND";
+    canvas_draw_str_aligned(canvas, 64, 41, AlignCenter, AlignBottom, reason);
+    snprintf(text, sizeof(text), "%u OF %u AFFECTED", (unsigned)affected,
+        (unsigned)sweep->completed);
+    canvas_draw_str_aligned(canvas, 64, 52, AlignCenter, AlignBottom, text);
+    entech_hint_ok(canvas, 4, 63, "RETEST");
+    entech_draw_right(canvas, 54, 59);
+    canvas_draw_str(canvas, 62, 63, "DETAILS");
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
+static uint8_t sweep_region_count(uint32_t mask) {
+    uint8_t count = 0;
+    for(uint8_t i = 0; i < SWEEP_BINS; i++) {
+        if(mask & (1UL << i)) count++;
+    }
+    return count;
+}
+
+static void draw_sweep_details(Canvas* canvas, const SweepState* sweep) {
+    char text[32];
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10, "TEST DETAILS");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    canvas_set_font(canvas, FontSecondary);
+    for(uint8_t i = 0; i < sweep->completed; i++) {
+        uint8_t baseline = 23 + i * 10U;
+        uint8_t regions = sweep_region_count(sweep->pass_masks[i]);
+        snprintf(text, sizeof(text), "SWEEP %u", (unsigned)(i + 1U));
+        canvas_draw_str(canvas, 4, baseline, text);
+        if(regions) snprintf(text, sizeof(text), "%u REGIONS", (unsigned)regions);
+        else snprintf(text, sizeof(text), "NO EVENTS");
+        canvas_draw_str_aligned(canvas, 124, baseline, AlignRight, AlignBottom, text);
+    }
+    canvas_draw_str(canvas, 4, 53, "REGIONS = 5% OF RANGE");
+    entech_draw_left(canvas, 4, 59);
+    canvas_draw_str(canvas, 12, 63, "SUMMARY");
+    entech_draw_right(canvas, 65, 59);
+    canvas_draw_str(canvas, 73, 63, "MAP");
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
 static void draw_sweep_result(Canvas* canvas, const SweepState* sweep) {
     uint32_t repeated = sweep_repeated(sweep);
     uint32_t all = 0;
@@ -696,7 +766,43 @@ static void draw_sweep_result(Canvas* canvas, const SweepState* sweep) {
     canvas_draw_str(canvas, 4, 53, "0%");
     canvas_draw_str_aligned(canvas, 64, 53, AlignCenter, AlignBottom, "3 PASSES");
     canvas_draw_str_aligned(canvas, 124, 53, AlignRight, AlignBottom, "100%");
-    entech_hint_ok(canvas, 4, 63, "RETEST");
+    entech_draw_left(canvas, 4, 59);
+    canvas_draw_str(canvas, 12, 63, "DETAILS");
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
+static void draw_help(Canvas* canvas, PotPage page) {
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10,
+        page == PageHelp ? "CONNECT POT" :
+        page == PageHelpUsage ? "HOW TO TEST" : "ABOUT POT TESTER");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    canvas_set_font(canvas, FontSecondary);
+
+    if(page == PageHelp) {
+        canvas_draw_str(canvas, 4, 23, "6 PB2: VCC / OUTER");
+        canvas_draw_str(canvas, 4, 33, "7 PC3: D1 / WIPER");
+        canvas_draw_str(canvas, 4, 43, "8 GND: GND / OUTER");
+        canvas_draw_str(canvas, 4, 53, "NO EXTERNAL VOLTAGE");
+        entech_draw_right(canvas, 4, 59);
+        canvas_draw_str(canvas, 12, 63, "NEXT");
+    } else if(page == PageHelpUsage) {
+        canvas_draw_str(canvas, 4, 23, "TEST OUT OF CIRCUIT");
+        canvas_draw_str(canvas, 4, 33, "TURN TO EACH END STOP");
+        canvas_draw_str(canvas, 4, 43, "CAPTURE EACH WITH OK");
+        canvas_draw_str(canvas, 4, 53, "NO EXTERNAL VOLTAGE");
+        entech_draw_left(canvas, 4, 59);
+        canvas_draw_str(canvas, 12, 63, "PINS");
+        entech_draw_right(canvas, 48, 59);
+        canvas_draw_str(canvas, 56, 63, "ABOUT");
+    } else {
+        canvas_draw_str(canvas, 4, 23, "Enlighten Tech");
+        canvas_draw_str(canvas, 4, 33, "PB2: INTERNAL PULL-UP");
+        canvas_draw_str(canvas, 4, 43, "PC3: ADC, 2.5 V SCALE");
+        canvas_draw_str(canvas, 4, 53, "V EQ: SCALED TO 3.3 V");
+        entech_draw_left(canvas, 4, 59);
+        canvas_draw_str(canvas, 12, 63, "TEST");
+    }
     canvas_draw_str(canvas, 102, 63, "BACK");
 }
 
@@ -762,7 +868,21 @@ static void draw_callback(Canvas* canvas, void* context) {
         break;
 
     case PageSweepResult:
+        draw_sweep_summary(canvas, &sweep);
+        break;
+
+    case PageSweepDetails:
+        draw_sweep_details(canvas, &sweep);
+        break;
+
+    case PageSweepMap:
         draw_sweep_result(canvas, &sweep);
+        break;
+
+    case PageHelp:
+    case PageHelpUsage:
+    case PageHelpAbout:
+        draw_help(canvas, page);
         break;
     }
 }
@@ -825,6 +945,18 @@ static void input_callback(InputEvent* event, void* context) {
     furi_message_queue_put(app->queue, event, 0);
 }
 
+#define OK_DOUBLE_CLICK_MS 300U
+
+static void menu_open(PotTester* app) {
+    switch(app->menu_index) {
+    case 0: begin_endpoints(app, false); break;
+    case 1: begin_sweep(app); break;
+    case 2: begin_endpoints(app, true); break;
+    case 3: begin_calibration(app); break;
+    default: break;
+    }
+}
+
 int32_t pot_tester_app(void* p) {
     UNUSED(p);
 
@@ -880,6 +1012,9 @@ int32_t pot_tester_app(void* p) {
     bool running = true;
     InputEvent event;
     uint32_t last_draw = furi_get_tick();
+    bool ok_pending = false;
+    uint32_t ok_tick = 0;
+    const uint32_t double_ticks = furi_ms_to_ticks(OK_DOUBLE_CLICK_MS);
 
     while(running) {
         uint16_t raw = furi_hal_adc_read(adc, FuriHalAdcChannel4);
@@ -906,6 +1041,8 @@ int32_t pot_tester_app(void* p) {
 
             if(event.type == InputTypeShort) {
                 if(app.page == PageMenu) {
+                    // A different short key cancels a pending menu selection.
+                    if(event.key != InputKeyOk) ok_pending = false;
                     switch(event.key) {
                     case InputKeyUp:
                         app.menu_index = (app.menu_index + MENU_COUNT - 1) % MENU_COUNT;
@@ -914,16 +1051,16 @@ int32_t pot_tester_app(void* p) {
                         app.menu_index = (app.menu_index + 1) % MENU_COUNT;
                         break;
                     case InputKeyOk:
-                        if(app.menu_index == 0) {
-                            begin_endpoints(&app, false);
-                        } else if(app.menu_index == 1) {
-                            begin_sweep(&app);
-                        } else if(app.menu_index == 2) {
-                            begin_endpoints(&app, true);
-                        } else if(app.menu_index == 3) {
-                            begin_calibration(&app);
+                        if(ok_pending) {
+                            if((uint32_t)(furi_get_tick() - ok_tick) < double_ticks) {
+                                app.page = PageHelp;
+                            } else {
+                                menu_open(&app);
+                            }
+                            ok_pending = false;
                         } else {
-                            app.page = (PotPage)(PageLive + app.menu_index);
+                            ok_tick = furi_get_tick();
+                            ok_pending = true;
                         }
                         break;
                     case InputKeyBack:
@@ -932,6 +1069,22 @@ int32_t pot_tester_app(void* p) {
                     default:
                         break;
                     }
+                } else if(app.page == PageHelp && event.key == InputKeyRight) {
+                    app.page = PageHelpUsage;
+                } else if(app.page == PageHelpUsage && event.key == InputKeyLeft) {
+                    app.page = PageHelp;
+                } else if(app.page == PageHelpUsage && event.key == InputKeyRight) {
+                    app.page = PageHelpAbout;
+                } else if(app.page == PageHelpAbout && event.key == InputKeyLeft) {
+                    app.page = PageHelpUsage;
+                } else if(app.page == PageSweepResult && event.key == InputKeyRight) {
+                    app.page = PageSweepDetails;
+                } else if(app.page == PageSweepDetails && event.key == InputKeyLeft) {
+                    app.page = PageSweepResult;
+                } else if(app.page == PageSweepDetails && event.key == InputKeyRight) {
+                    app.page = PageSweepMap;
+                } else if(app.page == PageSweepMap && event.key == InputKeyLeft) {
+                    app.page = PageSweepDetails;
                 } else if(event.key == InputKeyBack) {
                     app.sweep.active = false;
                     app.page = PageMenu;
@@ -967,6 +1120,14 @@ int32_t pot_tester_app(void* p) {
                 begin_endpoints(&app, false);
             }
 
+            furi_mutex_release(app.mutex);
+        }
+
+        // A lone short OK opens the selected menu once the double-click window ends.
+        if(ok_pending && (uint32_t)(furi_get_tick() - ok_tick) >= double_ticks) {
+            furi_mutex_acquire(app.mutex, FuriWaitForever);
+            if(app.page == PageMenu) menu_open(&app);
+            ok_pending = false;
             furi_mutex_release(app.mutex);
         }
 
