@@ -13,7 +13,8 @@ typedef enum {
     PageSweep,
     PageIdentify,
     PageCalibration,
-    PageEndpoints
+    PageEndpoints,
+    PageIdentifyResult
 } PotPage;
 
 typedef struct {
@@ -24,6 +25,8 @@ typedef struct {
     uint16_t raw_max;
     uint16_t first_endpoint;
     bool first_captured;
+    bool identifying;
+    uint16_t midpoint;
     PotPage page;
     uint8_t menu_index;
 } PotTester;
@@ -81,7 +84,9 @@ static uint8_t pot_position(uint16_t raw, uint16_t min, uint16_t max) {
     return ((uint32_t)(raw - min) * 100 + span / 2) / span;
 }
 
-static void begin_endpoints(PotTester* app) {
+static void begin_endpoints(PotTester* app, bool identifying) {
+    app->identifying = identifying;
+    app->midpoint = 0;
     app->first_captured = false;
     app->first_endpoint = 0;
     app->page = PageEndpoints;
@@ -103,17 +108,18 @@ static void capture_endpoint(PotTester* app) {
     if(endpoints_valid(min, max)) {
         app->raw_min = min;
         app->raw_max = max;
-        app->page = PageLive;
+        app->page = app->identifying ? PageIdentify : PageLive;
     }
 }
 
 static void draw_endpoints(
-    Canvas* canvas, uint16_t raw, bool first_captured, uint16_t first) {
+    Canvas* canvas, uint16_t raw, bool first_captured, uint16_t first, bool identifying) {
     char text[32];
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 4, 10,
-        first_captured ? "CALIBRATE 2/2" : "CALIBRATE 1/2");
+        identifying ? (first_captured ? "IDENTIFY 2/3" : "IDENTIFY 1/3") :
+                      (first_captured ? "CALIBRATE 2/2" : "CALIBRATE 1/2"));
     canvas_draw_line(canvas, 4, 13, 123, 13);
     canvas_set_font(canvas, FontSecondary);
 
@@ -134,6 +140,79 @@ static void draw_endpoints(
     } else {
         entech_hint_ok(canvas, 4, 63, "CAPTURE");
     }
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
+// Nominal divider model; replace with instrument calibration later.
+#define IDENTIFY_PULLUP_OHMS 40000U
+#define IDENTIFY_SUPPLY_MV 3300U
+#define IDENTIFY_ADC_REF_MV 2500U
+
+static uint32_t resistance_estimate(uint16_t min, uint16_t max) {
+    if(!endpoints_valid(min, max)) return 0;
+    // A grounded endpoint should be near zero; reject obviously wrong wiring.
+    uint32_t low_limit = (max - min) / 20U;
+    if(low_limit < 8U) low_limit = 8U;
+    if(min > low_limit) return 0;
+    uint32_t mv = ((uint32_t)max * IDENTIFY_ADC_REF_MV + 2047U) / 4095U;
+    if(mv == 0 || mv >= IDENTIFY_SUPPLY_MV) return 0;
+    uint32_t denominator = IDENTIFY_SUPPLY_MV - mv;
+    return (IDENTIFY_PULLUP_OHMS * mv + denominator / 2U) / denominator;
+}
+
+static const char* taper_estimate(uint8_t midpoint) {
+    if(midpoint <= 2 || midpoint >= 98) return "UNCLEAR - CHECK MID";
+    if(midpoint >= 40 && midpoint <= 60) return "LINEAR-LIKE";
+    if(midpoint <= 25 || midpoint >= 75) return "LOG-LIKE";
+    return "TAPER UNCLEAR";
+}
+
+static bool midpoint_valid(uint16_t raw, uint16_t min, uint16_t max) {
+    return endpoints_valid(min, max) && raw >= min && raw <= max;
+}
+
+static void draw_identify_mid(Canvas* canvas, uint16_t raw, uint16_t min, uint16_t max) {
+    char text[32];
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10, "IDENTIFY 3/3");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    canvas_set_font(canvas, FontSecondary);
+    canvas_draw_str_aligned(canvas, 64, 25, AlignCenter, AlignBottom, "TURN SHAFT HALFWAY");
+    canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignBottom, "PHYSICAL MIDPOINT");
+    snprintf(text, sizeof(text), "ADC: %u", (unsigned)raw);
+    canvas_draw_str_aligned(canvas, 64, 48, AlignCenter, AlignBottom, text);
+    if(midpoint_valid(raw, min, max)) {
+        entech_hint_ok(canvas, 4, 63, "CAPTURE");
+    } else {
+        canvas_draw_str(canvas, 4, 63, "CHECK RANGE");
+    }
+    canvas_draw_str(canvas, 102, 63, "BACK");
+}
+
+static void draw_identify_result(Canvas* canvas, uint16_t min, uint16_t max, uint16_t mid) {
+    char text[32];
+    uint32_t ohms = resistance_estimate(min, max);
+    uint8_t percent = pot_position(mid, min, max);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 4, 10, "IDENTIFY RESULT");
+    canvas_draw_line(canvas, 4, 13, 123, 13);
+    if(ohms == 0) {
+        snprintf(text, sizeof(text), "CHECK GND / ENDS");
+        canvas_set_font(canvas, FontSecondary);
+    } else if(ohms < 1000U) {
+        snprintf(text, sizeof(text), "~%lu Ohm", (unsigned long)ohms);
+    } else {
+        uint32_t tenths = (ohms + 50U) / 100U;
+        snprintf(text, sizeof(text), "~%lu.%lu kOhm",
+            (unsigned long)(tenths / 10U), (unsigned long)(tenths % 10U));
+    }
+    canvas_draw_str_aligned(canvas, 64, 28, AlignCenter, AlignBottom, text);
+    canvas_set_font(canvas, FontSecondary);
+    snprintf(text, sizeof(text), "MIDPOINT: %u%%", (unsigned)percent);
+    canvas_draw_str_aligned(canvas, 64, 40, AlignCenter, AlignBottom, text);
+    canvas_draw_str_aligned(canvas, 64, 51, AlignCenter, AlignBottom,
+        ohms ? taper_estimate(percent) : "RETEST WIRING");
+    entech_hint_ok(canvas, 4, 63, "RETEST");
     canvas_draw_str(canvas, 102, 63, "BACK");
 }
 
@@ -239,6 +318,8 @@ static void draw_callback(Canvas* canvas, void* context) {
     uint16_t max = app->raw_max;
     uint16_t first = app->first_endpoint;
     bool first_captured = app->first_captured;
+    bool identifying = app->identifying;
+    uint16_t midpoint = app->midpoint;
     PotPage page = app->page;
     uint8_t selected = app->menu_index;
 
@@ -254,11 +335,19 @@ static void draw_callback(Canvas* canvas, void* context) {
         break;
 
     case PageEndpoints:
-        draw_endpoints(canvas, raw, first_captured, first);
+        draw_endpoints(canvas, raw, first_captured, first, identifying);
         break;
 
     case PageLive:
         draw_live(canvas, raw, min, max);
+        break;
+
+    case PageIdentify:
+        draw_identify_mid(canvas, raw, min, max);
+        break;
+
+    case PageIdentifyResult:
+        draw_identify_result(canvas, min, max, midpoint);
         break;
 
     default:
@@ -310,7 +399,7 @@ static void backlight_update(
         state->previous_page = page;
     }
 
-    if(page == PageLive || page == PageEndpoints) {
+    if(page == PageLive || page == PageEndpoints || page == PageIdentify) {
         uint16_t change = raw >= state->adc_reference ?
             raw - state->adc_reference : state->adc_reference - raw;
         if(change >= WAKE_ADC_THRESHOLD) {
@@ -415,7 +504,9 @@ int32_t pot_tester_app(void* p) {
                         break;
                     case InputKeyOk:
                         if(app.menu_index == 0) {
-                            begin_endpoints(&app);
+                            begin_endpoints(&app, false);
+                        } else if(app.menu_index == 2) {
+                            begin_endpoints(&app, true);
                         } else {
                             app.page = (PotPage)(PageLive + app.menu_index);
                         }
@@ -430,10 +521,17 @@ int32_t pot_tester_app(void* p) {
                     app.page = PageMenu;
                 } else if(app.page == PageEndpoints && event.key == InputKeyOk) {
                     capture_endpoint(&app);
+                } else if(app.page == PageIdentify && event.key == InputKeyOk) {
+                    if(midpoint_valid(app.raw, app.raw_min, app.raw_max)) {
+                        app.midpoint = app.raw;
+                        app.page = PageIdentifyResult;
+                    }
+                } else if(app.page == PageIdentifyResult && event.key == InputKeyOk) {
+                    begin_endpoints(&app, true);
                 }
             } else if(event.type == InputTypeLong &&
                       event.key == InputKeyOk && app.page == PageLive) {
-                begin_endpoints(&app);
+                begin_endpoints(&app, false);
             }
 
             furi_mutex_release(app.mutex);
