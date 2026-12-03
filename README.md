@@ -1,62 +1,66 @@
 # Pot Tester
 
-An Enlighten Tech Flipper Zero application for testing passive potentiometers using three GPIO connections. Designed for classroom use and practical electronics diagnosis.
+A Flipper Zero application by Enlighten Tech for testing passive potentiometers, estimating resistance and taper, and detecting irregular electrical response. No additional test circuit is required for supported potentiometers.
 
-## Connection guide
+![Pot Tester live position and voltage display](screenshots/LiveTest.png)
 
-Disconnect the potentiometer from its circuit and any external power before connecting it to the Flipper.
+## Getting started
 
-| Flipper physical pin | GPIO | Potentiometer terminal |
-| --- | --- | --- |
-| 6 | PB2 | Outer terminal / VCC side |
-| 7 | PC3 | Wiper / D1, if marked as the analogue wiper |
-| 8 | GND | Other outer terminal / GND |
+Connect an isolated, unpowered potentiometer to the following GPIO pins:
 
-VCC and D1 are example terminal labels found on some modules, not universal pin names. Verify the module pinout before connecting. This application is intended for passive resistive potentiometers, not powered or digital-output modules. PB2 is a weak pull-up excitation point, not a power supply rail. Do not connect external voltage or the Flipper's 3.3 V or 5 V power pins to this circuit.
+| Flipper pin | GPIO | Potentiometer terminal |
+| :---: | --- | --- |
+| 6 | PB2 | Outer / VCC |
+| 7 | PC3 | Wiper / D1 (if analogue) |
+| 8 | GND | Outer / GND |
 
-Double-press OK on the main menu to open Help. Use Left and Right to navigate the connection, operating instructions and About pages; Back returns to the menu.
+**Do not apply external voltage.** PB2 provides weak pull-up excitation, not a power supply. Verify the terminal markings before connecting; powered modules and digital-output devices are not supported.
 
-## Modes
+Double-press OK from the main menu to open the built-in connection guide. Use Left and Right to navigate Help.
 
-- **Live Test:** Capture both physical end stops, then view electrical position, raw ADC counts and an equivalent 0-3.3 V output. Hold OK to recalibrate.
-- **Sweep Analysis:** Perform three guided sweeps to look for electrical irregularities. A summary, per-pass details and electrical region map are available. Rotate steadily over 3-5 seconds per sweep.
-- **Identify Pot:** Capture both ends and the mechanical midpoint to estimate total resistance and suggest a taper type.
-- **Calibration:** Use a known 4.7, 10, 22 or 47 kOhm reference resistor to estimate the effective internal pull-up resistance. Join pins 6 and 7 to one resistor terminal and pin 8 to the other. Select the matching reference value and capture a stable reading. Calibration is saved to application data on the SD card.
+| Main menu | Connection guide |
+| --- | --- |
+| ![Main menu](screenshots/MainMenu.png) | ![GPIO connection guide](screenshots/Help.png) |
 
-The display is kept awake during activity and returns to normal automatic backlight control after 60 seconds without significant input. The application does not change the saved system backlight settings.
+## Test modes
 
-## Measurement method
+| Mode | Function |
+| --- | --- |
+| **Live Test** | Capture both end stops and view electrical position, equivalent voltage and raw ADC readings. Hold OK to recalibrate. |
+| **Sweep Analysis** | Perform three guided sweeps to detect irregularities. View a condition summary, individual sweep details and suspect regions. Rotate steadily over 3-5 seconds per sweep. |
+| **Identify Pot** | Capture both end stops and the mechanical midpoint to estimate resistance and suggest taper type. |
+| **Calibration** | Use a known reference resistor to improve resistance estimates. Calibration is saved to the SD card. |
 
-PB2 is configured as an input with its internal pull-up enabled. The pull-up and potentiometer form a resistive voltage divider. PC3 measures the wiper using the ADC's 2.5 V scale. This allows a useful measurement range without an external excitation circuit for suitable potentiometers.
+| Sweep Analysis | Identify Pot |
+| --- | --- |
+| ![Sweep Analysis results](screenshots/SweepAnalysis.png) | ![Resistance and taper identification](screenshots/IdentifyPot.png) |
 
-PWM excitation was investigated during development but is not used in the current implementation. The internal pull-up method replaced it after hardware testing showed improved coverage for the tested potentiometer.
+The backlight stays active during button use or significant potentiometer movement and returns to automatic control after 60 seconds of inactivity.
 
-Endpoint calibration normalises the electrical reading between the two captured limits. The displayed **V EQ** is an equivalent voltage scaled to 0-3.3 V, not the actual voltage at PC3 or PB2. Raw ADC counts are retained for measurement and diagnosis.
+## Instrument calibration
 
-Resistance estimation uses the voltage divider relationship:
+For improved resistance estimates, disconnect the potentiometer and connect a known 4.7, 10, 22 or 47 kΩ resistor between pins 6+7 (joined) and pin 8. Select the matching resistance in Calibration and capture a stable reading.
 
-    Rpot = Rpullup * Vmax / (3.3 - Vmax)
+![Instrument calibration](screenshots/Calibration.png)
 
-Without instrument calibration, the nominal pull-up estimate is 40 kOhm. With a known reference resistor, the application estimates the effective pull-up:
+## Measurement notes
 
-    Rpullup = Rref * (3.3 - Vref) / Vref
+- PB2 uses its internal pull-up resistor; PC3 measures the wiper using the 2.5 V ADC scale.
+- **V EQ** is the calibrated electrical position expressed as an equivalent 0-3.3 V output, not the actual measured voltage.
+- Very low resistance may provide insufficient ADC resolution; high resistance may cause saturation.
+- Resistance and taper results are estimates. Sweep results indicate suspicious electrical behaviour, not a definitive diagnosis or guarantee of condition.
 
-These calculations assume a nominal 3.3 V rail and ADC voltage scale. Calibration improves the estimate but does not eliminate measurement uncertainty.
+## Build from source
 
-## Limitations
-
-- Low-resistance potentiometers may have too little ADC span; high-resistance potentiometers may saturate the ADC. Endpoint calibration cannot recover clipped measurements.
-- Resistance readings are estimates, not a substitute for a calibrated multimeter.
-- A single mechanical midpoint measurement suggests taper but does not prove the complete response curve.
-- Sweep Analysis detects suspicious electrical behaviour. Without independent shaft-angle measurement, it cannot reliably distinguish all contact faults from irregular hand motion. A good result does not guarantee a fault-free potentiometer.
-
-## Build
-
-From the application repository, with uFBT installed:
+With [uFBT](https://github.com/flipperdevices/flipperzero-ufbt) installed, run from the repository root:
 
 ```sh
 ufbt
 ufbt launch
 ```
 
-The shared drawing helpers follow the [Enlighten Tech Flipper Zero UI standard](https://github.com/gbhobbytech/enlighten-ui/tree/master/flipper-zero), derived from A/C Master. See ENTECH_UI_LICENSE for the shared library's licence notice.
+## Licence
+
+[MIT](LICENSE) - Copyright © 2026 Enlighten Tech.
+
+Uses the [Enlighten Tech Flipper Zero UI library](https://github.com/gbhobbytech/enlighten-ui/tree/master/flipper-zero). See [ENTECH_UI_LICENSE](ENTECH_UI_LICENSE).
